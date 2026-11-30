@@ -389,6 +389,77 @@ class Sync(Base):
         self.assertEqual(st["failed_step"], "sync")
         self.assertIn("boom", st["error"])
 
+    REPOS_CONFIG = "[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = %(g)s\nsync-type = rsync\n\n[horcrux]\nlocation = %(h)s\nsync-type = git\nsync-depth = 1\nsync-uri = https://example.org/horcrux-overlay.git\n"
+
+    def repos(self, with_git):
+        h = os.path.join(self.t.name, "horcrux")
+        os.makedirs(h)
+        with open(os.path.join(h, "README.md"), "w") as f:
+            f.write("x")
+        if with_git:
+            os.makedirs(os.path.join(h, ".git"))
+        self.out = {"portageq repos_config": self.REPOS_CONFIG % {"g": self.m.GENTOO_REPO, "h": h},
+                    "ls-remote": "ref: refs/heads/main\tHEAD\nabc\tHEAD\n"}
+        return h
+
+    def test_plain_directory_overlay_is_adopted_before_the_sync(self):
+        h = self.repos(False)
+        st = self.run_it()
+        self.assertEqual(st["result"], "ok", st.get("error"))
+        git = [c for c in self.calls if c[:3] == ["git", "-C", h]]
+        self.assertEqual([c[3] for c in git], ["init", "remote", "ls-remote", "fetch", "checkout", "remote"])
+        self.assertIn("origin/main", git[-2])
+        self.assertEqual(git[-1][-3:], ["set-head", "origin", "main"])
+        self.assertLess(self.calls.index(git[0]), self.calls.index(["emaint", "sync", "-a"]))
+        self.assertIn("horcrux adopted as a git checkout", st["steps"]["sync"])
+
+    def test_git_checkout_and_non_git_repos_are_left_alone(self):
+        self.repos(True)
+        self.run_it()
+        self.assertFalse(any(c[:1] == ["git"] for c in self.calls))
+
+    def test_failed_adoption_removes_its_git_dir_and_the_sync_still_runs(self):
+        h = self.repos(False)
+        self.rc = {"git -C %s fetch" % h: 1}
+        st = self.run_it()
+        self.assertIn(["emaint", "sync", "-a"], self.calls)
+        self.assertNotIn("adopted", str(st["steps"]["sync"]))
+
+    GENTOO_CFG = "[gentoo]\nlocation = %s\nsync-type = rsync\nsync-uri = rsync://192.0.2.33/gentoo-portage\nsync-rsync-verify-metamanifest = yes\n"
+
+    def test_stale_local_mirror_falls_back_to_upstream_once(self):
+        self.stamp(time.time() - 5 * 86400)
+        self.out = {"portageq repos_config": self.GENTOO_CFG % self.m.GENTOO_REPO, "emaint sync": "Action: sync for repo: gentoo, returned code = 0\n"}
+        envs = []
+        base = self.fake_sh
+
+        def sh(argv, log=None, timeout=None, env=None, full=False):
+            if "emaint" in argv and "-r" in argv:
+                envs.append(env)
+                self.stamp(time.time() - 600)  # the upstream sync brings a fresh tree
+            return base(argv, log, timeout, env, full)
+        self.m.sh = sh
+        st = self.m.do_run(self.conf(), "test", runner=sh)
+        self.assertEqual(st["result"], "ok", st.get("error"))
+        self.assertEqual(len(envs), 1)
+        self.assertIn("sync-uri = rsync://rsync.gentoo.org/gentoo-portage", envs[0]["PORTAGE_REPOSITORIES"])
+        self.assertIn("sync-rsync-verify-metamanifest = yes", envs[0]["PORTAGE_REPOSITORIES"])
+        self.assertNotIn("192.0.2.33", envs[0]["PORTAGE_REPOSITORIES"])
+        self.assertIn("synced from rsync://rsync.gentoo.org", st["steps"]["sync"])
+
+    def test_fresh_tree_or_upstream_uri_or_disabled_means_no_fallback(self):
+        self.out = {"portageq repos_config": self.GENTOO_CFG % self.m.GENTOO_REPO, "emaint sync": "Action: sync for repo: gentoo, returned code = 0\n"}
+        self.run_it()
+        self.assertFalse(any(c[:3] == ["emaint", "sync", "-r"] for c in self.calls))  # fresh tree
+        self.stamp(time.time() - 5 * 86400)
+        self.calls.clear()
+        self.run_it(SYNC_FALLBACK_AGE_HOURS="no")
+        self.assertFalse(any(c[:3] == ["emaint", "sync", "-r"] for c in self.calls))
+        self.calls.clear()
+        self.out = {"portageq repos_config": (self.GENTOO_CFG % self.m.GENTOO_REPO).replace("192.0.2.33/gentoo-portage", "rsync.gentoo.org/gentoo-portage"), "emaint sync": "Action: sync for repo: gentoo, returned code = 0\n"}
+        self.run_it()
+        self.assertFalse(any(c[:3] == ["emaint", "sync", "-r"] for c in self.calls))  # already upstream
+
 
 class Scheduling(Base):
     def test_due_gate(self):
@@ -453,6 +524,72 @@ class Scheduling(Base):
         finally:
             os.close(fd)
         os.close(self.m.take_lock(self.m.LOCK))
+
+
+class StaggerAndVerify(Base):
+    def setUp(self):
+        super().setUp()
+        self.m.SLEEP = lambda s: None
+        self.m.GENTOO_REPO = os.path.join(self.t.name, "gentoo")
+        os.makedirs(os.path.join(self.m.GENTOO_REPO, "metadata"))
+        with open(os.path.join(self.m.GENTOO_REPO, "metadata", "timestamp.chk"), "w") as f:
+            f.write(time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(time.time() - 3600)) + "\n")
+        self.m.other_emerge_running = lambda: False
+        self.m.on_battery = lambda: False
+
+    def write_conf(self, text, dropin=None):
+        with open(self.m.CONF, "w") as f:
+            f.write(text)
+        if dropin:
+            os.makedirs(self.m.CONF + ".d", exist_ok=True)
+            with open(os.path.join(self.m.CONF + ".d", "10-role.conf"), "w") as f:
+                f.write(dropin)
+
+    def test_drop_in_is_read_after_the_main_file(self):
+        self.write_conf("SNAPSHOT=yes\nRUN_HOURS=4\n", "SNAPSHOT=no\n")
+        c = self.m.read_conf()
+        self.assertEqual((c["SNAPSHOT"], c["RUN_HOURS"]), ("no", "4"))
+
+    def test_run_hours(self):
+        c = self.conf(RUN_HOURS="3, 15")
+        h = time.localtime().tm_hour
+        at = lambda hour: time.mktime(time.localtime(time.time())[:3] + (hour, 30, 0, 0, 0, -1))
+        self.assertTrue(self.m.run_hour_ok(c, at(3)))
+        self.assertTrue(self.m.run_hour_ok(c, at(15)))
+        self.assertFalse(self.m.run_hour_ok(c, at(4)))
+        self.assertTrue(self.m.run_hour_ok(self.conf(), at(4)))
+
+    def test_cron_outside_the_hour_does_not_run(self):
+        other = (time.localtime().tm_hour + 5) % 24
+        self.write_conf("RUN_HOURS=%d\n" % other)
+        ran = []
+        self.m.do_run = lambda conf, reason="manual", runner=None: ran.append(reason) or {"result": "ok"}
+        self.assertEqual(self.m.cmd_run(None, True), 0)
+        self.assertEqual(ran, [])
+        self.assertEqual(self.m.read_status(), {})  # the interval is not reset
+
+    def test_failing_precondition_defers_a_scheduled_run_only(self):
+        self.write_conf('PRE_UPDATE_CMD="dig peer"\n')
+        self.rc = {"dig peer": 1}
+        ran = []
+        self.m.do_run = lambda conf, reason="manual", runner=None: ran.append(reason) or {"result": "ok"}
+        self.assertEqual(self.m.cmd_run(None, True), 0)
+        self.assertEqual(ran, [])
+        self.assertEqual(self.m.read_status(), {})
+        self.m.cmd_run(None, False)  # a manual run does not wait for it
+        self.assertEqual(ran, ["manual"])
+
+    def test_post_update_check_failure_fails_the_run_at_verify(self):
+        self.rc = {"dig self": 1}
+        st = self.m.do_run(self.conf(POST_UPDATE_CMD="dig self", POST_UPDATE_TRIES="2"), "test", runner=self.fake_sh)
+        self.assertEqual((st["result"], st["failed_step"]), ("failed", "verify"))
+        self.assertEqual(len([c for c in self.calls if "dig self" in " ".join(c)]), 2)
+        self.assertIn("POST_UPDATE_CMD failed 2x", st["error"])
+
+    def test_post_update_check_passes(self):
+        st = self.m.do_run(self.conf(POST_UPDATE_CMD="dig self"), "test", runner=self.fake_sh)
+        self.assertEqual(st["result"], "ok")
+        self.assertEqual(st["steps"]["verify"], "ok")
 
 
 class Check(Base):
