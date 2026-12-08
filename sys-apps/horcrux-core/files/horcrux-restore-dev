@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""horcrux-restore-dev: give a slimmed Horcrux image back the development files its next SOURCE builds need.
+
+The live image is stripped to fit on a 2 GiB ISO: /usr/include, static libraries and the LLVM headers are removed and Portage's package
+database is edited to match (build/live-iso/common/vdb-prune.py), so Portage believes e.g. dev-libs/icu is fully installed while unicode/*.h is
+gone. `emerge -uUND @world` keeps an unchanged installed package, then compiles a package that needs those headers from source (a missing
+binary on the binhost, a USE set the binhost does not carry, a tree newer than the binhost) and fails: "unicode/uscript.h: No such file".
+
+This tool puts the missing headers back, and only where the coming update needs them:
+  1. plan   `emerge -pq -uUND --with-bdeps=y @world` (the options of the configuration): every `[ebuild` line is a source build;
+  2. need   the build and run dependencies (DEPEND/RDEPEND/BDEPEND of the ebuild, every conditional counted) of those packages, followed
+            through the candidates' own dependencies, since a library's .pc file pulls in the headers of its own libraries;
+  3. who    candidates = installed packages that ship a development interface (.pc file, unversioned lib*.so link) but no /usr/include
+            entry in their package database record, plus the names in /usr/share/horcrux/pruned-dev.list when the image carries one;
+  4. restore `emerge --oneshot --nodeps --usepkg --getbinpkg --keep-going` of the needed candidates (the binhost binary has the files).
+A package re-merged this way keeps its headers from then on, so a second run finds nothing to do. Nothing else is touched, nothing is
+rebooted, and the tool never fails the caller (exit 0) unless --strict.
+
+  horcrux-restore-dev [--dry-run] [--all] [--strict] [--quiet] [--root DIR]
+     --dry-run  print what would be restored          --all  every candidate, not only those the update needs
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+PRUNED_LIST = "usr/share/horcrux/pruned-dev.list"
+# images built before the list existed: the C library loses its static pieces too (libc_nonshared.a, libpthread.a: every 32-bit multilib source build links them)
+ALWAYS = ("sys-libs/glibc", "llvm-core/llvm", "llvm-core/clang")      # + the LLVM/Clang headers (/usr/lib/llvm/N/include) that mesa_clc, mesa, rust-bin consumers compile against
+DEV_RE = re.compile(r"(/pkgconfig/[^/ ]+\.pc|/lib(64)?/lib[^/ ]+\.so)( |$)")
+
+
+def entry_path(line):
+    if line.startswith("obj "):
+        return " ".join(line.rstrip("\n").split(" ")[1:-2])
+    if line.startswith("sym "):
+        return line[4:line.index(" -> ")]
+    return None
+
+
+def shrunk(pkgdir, root, contents, ratio=0.01):
+    """True when the files of the package that are still on disk add up to more than `ratio` less than the SIZE recorded at install time"""
+    try:
+        size = int(open(os.path.join(pkgdir, "SIZE")).read().strip())
+    except (OSError, ValueError):
+        return False
+    if size <= 0:
+        return False
+    have = 0
+    with open(contents, errors="surrogateescape") as f:
+        for ln in f:
+            if ln.startswith("obj "):
+                try:
+                    have += os.lstat(os.path.join(root, entry_path(ln).lstrip("/"))).st_size
+                except OSError:
+                    pass
+    return (size - have) > ratio * size
+
+
+def candidates(root):
+    """{cat/pkg: cat/pkg-ver dir name} of installed packages that have a development interface but lost their headers"""
+    out = {}
+    base = os.path.join(root, "var/db/pkg")
+    if not os.path.isdir(base):
+        return out
+    for cat in sorted(os.listdir(base)):
+        for pv in sorted(os.listdir(os.path.join(base, cat))):
+            cf = os.path.join(base, cat, pv, "CONTENTS")
+            if not os.path.isfile(cf):
+                continue
+            dev = inc = False
+            with open(cf, errors="surrogateescape") as f:
+                for ln in f:
+                    p = entry_path(ln)
+                    if not p:
+                        continue
+                    if p.startswith("/usr/include/"):
+                        inc = True
+                    elif not dev and DEV_RE.search(p):
+                        dev = True
+            # a package that kept a few headers (the strip keeps a short list) still lost the rest: the recorded install size (SIZE) says so
+            if dev and (not inc or shrunk(os.path.join(base, cat, pv), root, cf)):
+                m = re.match(r"(.*?)-(\d[^-]*(?:-r\d+)?)$", pv)
+                out[f"{cat}/{m.group(1) if m else pv}"] = f"{cat}/{pv}"
+    lst = os.path.join(root, PRUNED_LIST)
+    if os.path.isfile(lst):
+        for ln in open(lst):
+            ln = ln.strip()
+            if ln and not ln.startswith("#"):
+                cp = re.sub(r"-\d.*$", "", ln)
+                if os.path.isdir(os.path.join(base, cp.split("/")[0])) and any(d.startswith(cp.split("/")[1] + "-") for d in os.listdir(os.path.join(base, cp.split("/")[0]))):
+                    out.setdefault(cp, ln)
+    return out
+
+
+def slot_atoms(root, cp):
+    """cat/pkg:SLOT of every installed instance of cat/pkg (a multi-slot package such as llvm-core/llvm must come back in the slot that is installed,
+    not in the newest one the binhost has)"""
+    cat, pn = cp.split("/")
+    base = os.path.join(root, "var/db/pkg", cat)
+    out = set()
+    if os.path.isdir(base):
+        for d in os.listdir(base):
+            if re.match(re.escape(pn) + r"-\d", d):
+                try:
+                    slot = open(os.path.join(base, d, "SLOT")).read().strip().split("/")[0]
+                except OSError:
+                    continue
+                out.add(f"{cp}:{slot}")
+    return sorted(out) or [cp]
+
+
+def plan_source_builds(text):
+    """cat/pkg-ver of every `[ebuild` line of an `emerge -pq` listing"""
+    res = []
+    for ln in text.splitlines():
+        m = re.match(r"\[ebuild[^\]]*\]\s+(\S+?)(?::\S+)?(?:\s|$)", ln)
+        if m:
+            res.append(re.sub(r"::.*$", "", m.group(1)))
+    return res
+
+
+def binary_atoms(text):
+    """cat/pkg of every `[binary` line of an `emerge -pq` listing (the packages whose binary the binhost has)"""
+    res = []
+    for ln in text.splitlines():
+        m = re.match(r"\[binary[^\]]*\]\s+(\S+?)(?::\S+)?(?:\s|$)", ln)
+        if m:
+            res.append(re.sub(r"-\d[^/]*$", "", re.sub(r"::.*$", "", m.group(1))))
+    return res
+
+
+def needed(cands, builds, deps_of):
+    """candidates among the dependencies of `builds`, found by walking the whole dependency graph (virtuals such as virtual/libudev and
+    ordinary libraries are walked through, since a header of a candidate is reached through them). deps_of(cpv_or_cp) -> set of cp"""
+    seen, want, todo = set(), set(), []
+    for b in builds:
+        todo.extend(deps_of(b))
+    while todo:
+        cp = todo.pop()
+        if cp in seen:
+            continue
+        seen.add(cp)
+        if cp in cands:
+            want.add(cp)
+        todo.extend(deps_of(cp))
+    return want
+
+
+def portage_deps():
+    import portage  # only here: unit tests inject deps_of
+    from portage.dep import Atom, use_reduce
+    tree = portage.db[portage.root]["porttree"].dbapi
+    var = portage.db[portage.root]["vartree"].dbapi
+    cache = {}
+
+    def deps_of(x):
+        if x in cache:
+            return cache[x]
+        cache[x] = set()
+        keys = ("DEPEND", "RDEPEND", "BDEPEND", "PDEPEND")
+        try:
+            if re.search(r"-\d", x):
+                try:
+                    vals = tree.aux_get(x, keys)
+                except KeyError:
+                    vals = var.aux_get(x, keys)
+            else:
+                best = var.match(x)
+                vals = var.aux_get(best[-1], keys) if best else ("",) * 4
+            cps = set()
+            for v in vals:
+                for a in use_reduce(v, matchall=True, flat=True, token_class=Atom):
+                    if isinstance(a, Atom) and not a.blocker:
+                        cps.add(a.cp)
+            cache[x] = cps
+        except Exception:
+            pass
+        return cache[x]
+    return deps_of
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--strict", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--root", default="/")
+    a = ap.parse_args(argv)
+    say = (lambda *x: None) if a.quiet else (lambda *x: print("horcrux-restore-dev:", *x, flush=True))
+    if os.geteuid() != 0 and not a.dry_run and a.root == "/":
+        print("horcrux-restore-dev: must run as root", file=sys.stderr)
+        return 2
+    rc = 0
+    try:
+        cands = candidates(a.root)
+        a_root = a.root
+        base_db = os.path.join(a.root, "var/db/pkg")
+        for cp in ALWAYS:
+            c, pn = cp.split("/")
+            if os.path.isdir(os.path.join(base_db, c)) and any(re.match(re.escape(pn) + r"-\d", d) for d in os.listdir(os.path.join(base_db, c))):
+                cands.setdefault(cp, cp)
+        if not cands:
+            say("no installed package is missing its development files")
+            return 0
+        order = []
+        if a.all:
+            want = set(cands)
+        else:
+            p = subprocess.run(["emerge", "--pretend", "--quiet", "--color=n", "--nospinner", "--update", "--changed-use", "--newuse", "--deep", "--with-bdeps=y", "@world"],
+                               capture_output=True, text=True)
+            if p.returncode != 0:
+                say("the update does not resolve yet (nothing to base the restore on): skipped")
+                return 0
+            builds = plan_source_builds(p.stdout)
+            want = needed(cands, builds, portage_deps()) if builds else set()
+            order = [re.sub(r"-\d[^/]*$", "", b) for b in builds]       # the plan's merge order
+            say(f"{len(builds)} source build(s) planned, {len(want)} of {len(cands)} slimmed package(s) needed")
+        if not want:
+            return 0
+        # only what the binhost has a binary for: a missing binary would be a source build of its own, without its dependencies' headers
+        base = ["emerge", "--oneshot", "--nodeps", "--usepkg", "--getbinpkg", "--color=n", "--nospinner"]
+        every = sorted(a for cp in want for a in slot_atoms(a_root, cp))
+        pp = subprocess.run(base + ["--pretend", "--quiet"] + every, capture_output=True, text=True)
+        have = set(binary_atoms(pp.stdout))
+        atoms = [a for a in every if a.split(":")[0] in have]
+        if len(atoms) < len(want):
+            say(f"{len(want) - len(atoms)} without a binary on the binhost are left to their own build")
+        # a package that has no binary (gcr 4.4.1) but is only rebuilt LATER in the plan still lacks its headers when a consumer that is built earlier needs
+        # them (Portage does not order a consumer after an upgrade the installed version already satisfies): build those first, one by one, in the plan's order
+        src = [cp for cp in (order if not a.all else []) if cp in want and cp not in have]
+        if not atoms and not src:
+            return 0
+        say("restoring development files of: " + " ".join(atoms))
+        if a.dry_run:
+            return 0
+        if atoms:
+            p = subprocess.run(base + ["--usepkgonly", "--keep-going", "--quiet-build=y"] + atoms)
+            if p.returncode != 0:
+                say(f"emerge returned {p.returncode}")
+                rc = p.returncode
+        for cp in src:
+            say(f"no binary for {cp}: building it now (its headers are needed by a package built earlier)")
+            p = subprocess.run(base + ["--quiet-build=y"] + slot_atoms(a_root, cp))
+            if p.returncode != 0:
+                say(f"{cp}: emerge returned {p.returncode}")
+                rc = p.returncode
+    except Exception as e:  # never break the update flow
+        say(f"error: {e}")
+        rc = 1
+    return rc if a.strict else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
