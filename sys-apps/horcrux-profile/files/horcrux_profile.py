@@ -10,7 +10,7 @@ comes from a repository the profile trusts for source installs (script/config-on
 Profile (schema 1), every key optional except schema and machine.hostname:
 
     schema = 1
-    [machine]   hostname = "box"  edition = "server"|"gnome-light"|"gnome"|"xfce"  timezone = "UTC"  locale = "en_US.UTF-8"  keymap = "us"
+    [machine]   hostname = "box"  edition = "server"|"gnome-light"|"gnome"|"xfce"|"kde"  timezone = "UTC"  locale = "en_US.UTF-8"  keymap = "us"
     [disk]      (used by the installer only: disks, filesystem, raid, encryption, swap)
     [[users]]   name = "alice"  fullname = ""  admin = true  groups = ["docker"]  ssh_keys = ["ssh-ed25519 ..."]  password_hash = "$6$..."
     [unlock]    ssh = true  ssh_keys = ["ssh-ed25519 ..."]  net_wait_s = 30   (opt-in remote ssh unlock of an encrypted install; docs/ISO-INSTALL.md)
@@ -51,13 +51,13 @@ SCHEMA = 1
 STATE = os.environ.get("HORCRUX_PROFILE_STATE", "/var/lib/horcrux/profile")
 GEN_DIR = STATE + "/generations"
 OWNED = "horcrux-profile"                       # file name used under /etc/portage/package.*/ and repos.conf/binrepos.conf
-EDITIONS = ("server", "gnome-light", "gnome", "xfce")
+EDITIONS = ("server", "gnome-light", "gnome", "xfce", "kde")
 # packages an edition adds on top of the ISO it is installed from (the full GNOME edition from the GNOME (light) ISO)
 EDITION_PACKAGES = {"gnome": ["gnome-base/gnome", "gnome-extra/horcrux-gnome-extras"]}
 # binary repositories an edition adds: desktop packages built under the GNOME ISO's own Portage profile, so their USE matches a desktop
 # install (ctg-binhost lane amd64/gnome, OpenRC). Keyed by (edition, init system, arch); listed after the profile's own [[binrepos]].
 # `[software] edition_binrepos = false` in a profile leaves them out.
-_GNOME_OPENRC = [{"name": "ctg-binhost-gnome", "uri": "https://binhost.canutethegreat.com/amd64/gnome", "priority": 8000}]
+_GNOME_OPENRC = [{"name": "ctg-binhost-gnome", "uri": "https://binhost.errant.solutions/amd64/gnome", "priority": 8000}]
 EDITION_BINREPOS = {("gnome", "openrc", "amd64"): _GNOME_OPENRC, ("gnome-light", "openrc", "amd64"): _GNOME_OPENRC}
 ATOM_RE = re.compile(r"^(@[A-Za-z0-9_.+-]+|[<>=~]{0,2}[A-Za-z0-9+_.-]+/[A-Za-z0-9+_-]+(-[0-9][A-Za-z0-9._*-]*)?(:[A-Za-z0-9._/*-]+)?(::[A-Za-z0-9_-]+)?)$")
 # package.* files also take wildcards: */*, */*::repo, cat/*, */pkg (never in software.packages)
