@@ -55,6 +55,8 @@ RDEPEND="
 	app-arch/zstd
 	app-emulation/libvirt[qemu]
 	app-emulation/qemu[spice,usbredir,virtfs,vnc,zstd]
+	sys-apps/acl
+	sys-apps/util-linux
 	media-video/ffmpeg[vpx,x264]
 	net-dns/dnsmasq
 	net-fs/nfs-utils
@@ -187,6 +189,6 @@ pkg_postinst() {
 	elog "  rc-update add libvirtd default; rc-update add horcrux-api default; rc-service horcrux-api start    # web UI https://<host> (ports 443 and 80; Settings > Web listeners)"
 	elog "Web UI login: sign in with a SYSTEM user (PAM service /etc/pam.d/horcrux) who is in the horcrux-admin or wheel group; there is no 'admin' account."
 	elog "  gpasswd -a <user> horcrux-admin     # on every node: each node authenticates against its own users (or a shared SSSD/LDAP directory)"
-	elog "  root cannot log in to the web UI unless [auth] allow_root = true in /etc/horcrux/config.toml; see docs/WEB-LOGIN-PAM.md"
+	elog "  root cannot log in to the web UI unless the setting auth.allow_root is on (PUT /api/system/settings/auth.allow_root); see docs/WEB-LOGIN-PAM.md"
 	elog "MIGRATION: old Horcrux-only accounts keep working for this release (read-only); the legacy 'admin' is disabled by the first PAM administrator login."
 }

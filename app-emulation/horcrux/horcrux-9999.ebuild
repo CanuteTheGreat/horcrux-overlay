@@ -87,6 +87,8 @@ RDEPEND="
 	)
 	qemu? (
 		app-emulation/qemu[spice,usbredir,virtfs,vnc]
+		sys-apps/acl
+		sys-apps/util-linux
 		media-video/ffmpeg[vpx,x264]
 		app-emulation/libvirt
 	)
@@ -415,7 +417,7 @@ src_install() {
 
 	# Install default configuration
 	insinto /etc/horcrux
-	newins "${S}/deploy/config.toml.example" config.toml
+	newins "${S}/horcrux-api/config.example.toml" config.toml
 	fperms 0640 /etc/horcrux/config.toml
 
 	# udev must not rewrite the MAC of VM tap/macvtap devices (see the file)
