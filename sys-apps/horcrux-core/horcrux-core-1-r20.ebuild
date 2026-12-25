@@ -83,6 +83,10 @@ KEYWORDS="amd64 arm64"
 #   needs `hashcat`/CUDA tools built the right way too. `horcrux doctor` shows the result.
 # horcrux-restore-dev (-r19): a library that goes missing during the restore (libnghttp3.so.9: git-remote-https and so every `emaint sync` broke after an
 #   interrupted run, nightly 15251) is repaired from the binhost WITH its dependencies, also at the start of the next run, not only the consumer alone.
+# horcrux-restore-dev (-r20, upgrade-path nightly 60222): a source build the tool itself has to make (no binary anywhere) runs with its dependencies and build
+#   dependencies, never --nodeps (evolution-data-server had no cmake, mutter no graphene: the gnome-shell build after them lacked clutter/clutter.h); the consumer
+#   reinstall of the repair step uses binaries only (vte, gnome-console, thermald were compiled without dependencies); and the headers needed by packages our binhost
+#   publishes are restored too, because Portage compiles them when that host's index cannot be read (HTTP 530 for minutes: cowsql died on raft.h).
 # sys-apps/horcrux-motd (-r12): installed hosts get a dynamic login message and a pre-login authorized-use banner instead of the live medium's motd.
 RDEPEND="
 	acct-group/portage
