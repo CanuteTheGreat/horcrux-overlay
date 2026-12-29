@@ -9,6 +9,9 @@ Before=horcrux-api.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/libexec/horcrux-measured/run unlock
+# before shutdown or reboot: prepare the vault key for what the next boot will measure when the boot files changed (never fails the shutdown)
+ExecStop=-/usr/libexec/horcrux-measured/run prepare-reboot
+TimeoutStopSec=120
 # exit 2 = the TPM refused and the vault stays locked (recovery key): reported in the journal, but the boot continues; the unit is not "failed"
 SuccessExitStatus=2
 # Why root and which rights: it mounts the vault dataset, and mount(2) needs CAP_SYS_ADMIN: that is the ONLY capability left (docs/OCCLUMENCY-MEASURED.md, PRIVILEGES.md).
@@ -17,12 +20,11 @@ SuccessExitStatus=2
 SupplementaryGroups=tss
 CapabilityBoundingSet=CAP_SYS_ADMIN
 NoNewPrivileges=yes
+# NOT used on purpose: ProtectKernelTunables/Modules/Logs, ProtectControlGroups, ProtectClock, ProtectSystem, PrivateTmp. Each of them puts the service in its own mount namespace,
+# and a mount made there (the vault!) is invisible to the rest of the system, also with MountFlags=shared. Measured in the nested lab on a systemd install (evid sysd3):
+# with caps+NoNewPrivileges only the vault shows on the host; with ProtectKernelTunables alone it does not. The capability cut already removes what they guard
+# (CAP_SYS_MODULE, CAP_SYSLOG, CAP_SYS_TIME are not in the bounding set).
 RestrictAddressFamilies=AF_UNIX
-ProtectKernelModules=yes
-ProtectKernelLogs=yes
-ProtectKernelTunables=yes
-ProtectControlGroups=yes
-ProtectClock=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native
